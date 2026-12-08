@@ -1,0 +1,81 @@
+name: upstream-check
+
+# Compares the overlay against upstream CRUX opt and contrib every day.
+# For each upstream, keeps one open issue whose body is the current status
+# (outdated ports) and comments on it whenever that upstream moved:
+# new/removed ports and commits.
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  OVERLAY_BRANCH: '3.8'
+  UPSTREAM_BRANCH: '3.8'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - upstream: opt
+            other: contrib
+          - upstream: contrib
+            other: opt
+    env:
+      UPSTREAM_URL: https://git.crux.nu/ports/${{ matrix.upstream }}.git
+      OTHER_URL: https://git.crux.nu/ports/${{ matrix.other }}.git
+      COMMIT_URL: 'https://git.crux.nu/ports/${{ matrix.upstream }}.git/commit/?id=%s'
+      ISSUE_TITLE: 'Upstream sync report (${{ matrix.upstream }} 3.8)'
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: Checkout overlay
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.OVERLAY_BRANCH }}
+          path: overlay
+
+      - name: Clone upstreams
+        run: |
+          git clone -q --filter=blob:none --single-branch -b "$UPSTREAM_BRANCH" "$UPSTREAM_URL" upstream
+          git clone -q --depth 1 -b "$UPSTREAM_BRANCH" "$OTHER_URL" other
+
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OTHER_UPSTREAMS: other
+        run: |
+          issue=$(gh issue list --state open --limit 100 --json number,title \
+                    -q '.[] | "\(.number)\t\(.title)"' | awk -F'\t' -v t="$ISSUE_TITLE" '$2==t {print $1; exit}')
+
+          since=""
+          if [ -n "$issue" ]; then
+            since=$(gh issue view "$issue" --json body -q .body | sed -n 's/.*<!-- upstream-head: \([0-9a-f]*\) -->.*/\1/p' | tail -1)
+          fi
+
+          bash self/.github/scripts/upstream-check.sh overlay upstream "$since" > report.md
+          # Status and diffs only (no changes section) for the issue body
+          bash self/.github/scripts/upstream-check.sh overlay upstream > status.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -z "$issue" ]; then
+            gh issue create --title "$ISSUE_TITLE" --body-file status.md
+          else
+            gh issue edit "$issue" --body-file status.md
+            if grep -q '^## Upstream changes' report.md; then
+              sed -n '/^## Upstream changes/,$p' report.md | grep -v '^<!-- upstream-head' > changes.md
+              gh issue comment "$issue" --body-file changes.md
+            fi
+          fi
